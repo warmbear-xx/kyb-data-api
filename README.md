@@ -50,6 +50,29 @@ fastapi-kyb-api/
 
 ---
 
+## 架构与请求链路
+
+```mermaid
+flowchart LR
+    C[客户端 / AI Agent] --> K[API Key 鉴权<br/>+ 滑动窗口限流]
+    K --> R[routers<br/>参数校验 / 响应组装]
+    R --> S[services/company_service<br/>实体解析 + 多源聚合]
+    S --> DB[(SQLite<br/>company + company_source)]
+    S --> CONF[字段级置信度<br/>加权平均 × 一致率]
+    CONF --> R
+    R --> O[统一响应<br/>code + request_id]
+
+    style C fill:#e8f0fe,stroke:#4285f4
+    style S fill:#e6f4ea,stroke:#34a853
+    style DB fill:#fef7e0,stroke:#f9ab00
+    style O fill:#fce8e6,stroke:#ea4335
+```
+
+一次核验请求的数据流：`鉴权 → 限流 → 参数校验 → 注册号精确匹配 / 名称归一化模糊匹配 → 读取多源记录 → 字段级置信度聚合 → 结构化响应`。
+任一环节失败都走统一异常处理器，返回稳定的 `code` + `request_id`，Agent 可据此分支。
+
+---
+
 ## 快速启动
 
 ```bash
@@ -114,6 +137,51 @@ curl -X POST -H "X-API-Key: demo-key" -H "Content-Type: application/json" \
 
 ---
 
+## 运行效果（真实输出，非示意图）
+
+启动后访问 `http://127.0.0.1:8000/docs` 可见自动生成的 Swagger 文档。批量核验接口调用示例：
+
+```bash
+$ curl -X POST -H "X-API-Key: demo-key" -H "Content-Type: application/json" \
+    -d '{"identifiers":["91440300MA5EXAMPLE1","NOT-EXIST"]}' \
+    http://127.0.0.1:8000/v1/companies/enrich
+```
+
+```json
+{
+  "requested": 2,
+  "matched": 1,
+  "results": [
+    {
+      "identifier": "91440300MA5EXAMPLE1",
+      "found": true,
+      "company": {
+        "name": "深圳前海星辰科技有限公司",
+        "status": "active", "risk_level": "low",
+        "sources": [
+          {"source_name": "registry", "field_name": "status",
+           "field_value": "active", "confidence": 1.0, "fetched_at": "..."},
+          {"source_name": "tax_office", "field_name": "status",
+           "field_value": "active", "confidence": 0.95, "fetched_at": "..."}
+        ]
+      },
+      "error": null
+    },
+    {"identifier": "NOT-EXIST", "found": false, "company": null, "error": null}
+  ]
+}
+```
+
+**注意**：单条未命中用 `found=false` 表达（是正常业务结果，不是错误），不影响整批返回 200——这是给 Agent 用的关键设计（Agent 按 `found` 分支），而不是一条查不到就整批 500。`matched` 字段直接给出命中数，调用方无需自己遍历统计。
+
+鉴权失败返回统一结构：
+
+```json
+{"code": "UNAUTHORIZED", "message": "Missing or invalid API key", "request_id": "..."}
+```
+
+---
+
 ## 测试
 
 ```bash
@@ -125,3 +193,25 @@ pytest -q
 测试使用内存 SQLite 并通过 `app.dependency_overrides` 覆写 `get_db`，不污染开发库。
 
 ---
+
+## 设计要点（面试可讲）
+
+1. **多源数据不覆盖，只聚合**。KYB 场景里工商、税务、制裁名单常常口径冲突。
+   本 Demo 保留每条来源记录 + 置信度，聚合得分 = 加权平均 × 一致率，
+   而不是简单 `UPDATE` 覆盖。这与我做科研数据时「口径校验 + 异常识别」的思路一致。
+2. **实体解析**。注册号精确匹配优先；名称经 NFKC + 去标点 + 小写归一化后模糊匹配，
+   这是低成本的 blocking 策略；真实高并发场景可再加向量召回 / 相似度模型。
+3. **给 Agent 的接口设计**。`enrich` 批量接口单条失败仅标记 `error`，不整批 500；
+   响应模型显式声明，OpenAPI 文档即契约；错误码稳定，Agent 可据此决定重试或转人工。
+4. **安全与稳定性**。API Key 鉴权 + 滑动窗口限流（生产环境换 Redis 以支持多 worker）；
+   统一异常处理保证任何错误都返回同一结构；`request_id` 贯穿全链路。
+5. **可测试性**。业务逻辑与 HTTP 解耦，依赖注入让测试可用内存库，无需外部服务。
+
+---
+
+## 已知简化（诚实说明，面试加分）
+
+- 限流为进程内内存实现，多实例部署时需换 Redis。
+- 置信度权重为演示值，真实系统应由数据质量团队标定并做 A/B 校验。
+- 未接入真实上游数据源与异步任务队列（生产环境 KYB 核验通常是异步 case + 轮询）。
+- 用户认证用静态 API Key，正式产品应使用签名密钥 / OAuth 并做租户隔离。
